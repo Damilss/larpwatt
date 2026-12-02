@@ -1,0 +1,970 @@
+#!/usr/bin/env python3
+"""
+LARPWATT // tactical power telemetry terminal for macOS.
+
+Live view of how much power your Mac is pulling, read straight from the
+battery controller via `ioreg`. No sudo, no dependencies: just Python 3.
+
+Every number on screen is real. The styling is the only fiction.
+"""
+
+from __future__ import annotations
+
+import argparse
+import curses
+import json
+import locale
+import os
+import plistlib
+import random
+import socket
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from collections import deque
+from dataclasses import asdict, dataclass, field
+
+VERSION = "1.0"
+NO_ETA = 65535
+MIN_W, MIN_H = 80, 24
+RATES = [0.25, 0.5, 1.0, 2.0, 5.0]
+THEMES = ["phosphor", "amber", "ice", "blood"]
+THREAT_LABELS = ["NOMINAL", "GUARDED", "ELEVATED", "HIGH", "CRITICAL"]
+BLOCKS = " ▁▂▃▄▅▆▇█"
+PARTIAL = " ▏▎▍▌▋▊▉"
+FRAME_MAGIC = b"LPW\x01"
+
+
+class TelemetryError(RuntimeError):
+    pass
+
+
+# ─────────────────────────────────────────────────────────────────────────── #
+# Telemetry
+# ─────────────────────────────────────────────────────────────────────────── #
+
+@dataclass
+class Sample:
+    t: float
+    on_ac: bool
+    charging: bool
+    full: bool
+    pct: int
+    intake_w: float              # watts arriving from the charger
+    load_w: float                # watts the Mac itself is burning
+    batt_w: float                # + charging / - draining
+    volts: float
+    amps_ma: int
+    temp_c: float | None = None
+    cycles: int | None = None
+    health_pct: float | None = None
+    cap_mah: int | None = None
+    max_mah: int | None = None
+    design_mah: int | None = None
+    cells_mv: list = field(default_factory=list)
+    eta_min: int | None = None
+    adapter_name: str | None = None
+    adapter_w: int | None = None
+    adapter_v: float | None = None
+    telemetry: bool = True       # False = load is estimated, not measured
+    gauge_blob: bytes = b""      # raw BatteryState bytes from the gauge chip
+
+
+def _signed(v):
+    if isinstance(v, int) and v >= 2**63:
+        return v - 2**64
+    return v
+
+
+def read_raw() -> dict:
+    try:
+        out = subprocess.run(
+            ["ioreg", "-rw0", "-c", "AppleSmartBattery", "-a"],
+            capture_output=True, timeout=5, check=False,
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise TelemetryError(f"ioreg failed: {e}") from e
+    if not out.strip():
+        raise TelemetryError("no battery controller found (desktop Mac?)")
+    try:
+        data = plistlib.loads(out)
+    except Exception as e:  # noqa: BLE001
+        raise TelemetryError(f"unreadable ioreg output: {e}") from e
+    if not data:
+        raise TelemetryError("no battery controller found (desktop Mac?)")
+    return data[0]
+
+
+def parse(d: dict, t: float) -> Sample:
+    tel = d.get("PowerTelemetryData") or {}
+    on_ac = bool(d.get("ExternalConnected"))
+    mv = d.get("Voltage") or 0
+    ma = _signed(d.get("InstantAmperage", d.get("Amperage", 0)) or 0)
+    batt_w = mv * ma / 1e6
+
+    intake_w = (tel.get("SystemPowerIn") or 0) / 1000 if on_ac else 0.0
+    measured = tel.get("SystemLoad")
+    if measured:
+        load_w, telemetry = measured / 1000, True
+    else:
+        load_w = max(intake_w - batt_w if on_ac else -batt_w, 0.0)
+        telemetry = False
+
+    cur, mx = d.get("CurrentCapacity") or 0, d.get("MaxCapacity") or 100
+    pct = round(100 * cur / mx) if mx else 0
+
+    raw_max, design = d.get("AppleRawMaxCapacity"), d.get("DesignCapacity")
+    health = 100 * raw_max / design if raw_max and design else None
+    temp = d.get("Temperature")
+
+    charging = bool(d.get("IsCharging"))
+    if charging:
+        eta = d.get("AvgTimeToFull")
+    elif not on_ac:
+        eta = d.get("AvgTimeToEmpty")
+    else:
+        eta = None
+    if eta is None or eta == NO_ETA or eta < 0:
+        eta = None
+
+    adapter = (d.get("AdapterDetails") or {}) if on_ac else {}
+    av = adapter.get("AdapterVoltage")
+    bdata = d.get("BatteryData") or {}
+    cells = [c for c in (bdata.get("CellVoltage") or []) if isinstance(c, int) and c > 0]
+    blob = bdata.get("BatteryState")
+
+    return Sample(
+        t=t, on_ac=on_ac, charging=charging, full=bool(d.get("FullyCharged")),
+        pct=pct, intake_w=intake_w, load_w=load_w, batt_w=batt_w,
+        volts=mv / 1000, amps_ma=ma,
+        temp_c=temp / 100 if temp else None,
+        cycles=d.get("CycleCount"), health_pct=health,
+        cap_mah=d.get("AppleRawCurrentCapacity"), max_mah=raw_max,
+        design_mah=design, cells_mv=cells, eta_min=eta,
+        adapter_name=adapter.get("Name") or adapter.get("Description"),
+        adapter_w=adapter.get("Watts"), adapter_v=av / 1000 if av else None,
+        telemetry=telemetry,
+        gauge_blob=blob if isinstance(blob, bytes) else b"",
+    )
+
+
+def sample() -> Sample:
+    return parse(read_raw(), time.time())
+
+
+def threat_level(s: Sample) -> int:
+    if s.on_ac:
+        cap = s.adapter_w or s.intake_w
+        if not cap:
+            return 0
+        r = s.load_w / cap
+        return 0 if r < .35 else 1 if r < .6 else 2 if r < .85 else 3 if r < 1 else 4
+    if s.pct <= 5:
+        return 4
+    if s.pct <= 10:
+        return 3
+    if s.pct <= 20 or s.load_w > 25:
+        return 2
+    return 1  # running on reserve is never better than GUARDED
+
+
+def eta_str(s: Sample) -> str:
+    if s.full:
+        return "FULL"
+    if s.eta_min:
+        h, m = divmod(s.eta_min, 60)
+        return f"{'FULL' if s.charging else 'EMPTY'} {h}h{m:02d}m"
+    if s.charging or not s.on_ac:
+        return "CALC…"
+    return "HOLD"
+
+
+def pack_frame(s: Sample, seq: int) -> bytes:
+    """Pack one sample into a binary telemetry frame (big-endian).
+
+    off  size  field
+      0     4  magic "LPW\\x01"
+      4     4  sequence number
+      8     4  unix time (s)
+     12     2  pack voltage (mV)
+     14     2  pack current (mA, signed, + = charging)
+     16     4  power in from charger (mW)
+     20     4  system load (mW)
+     24     4  battery power (mW, signed)
+     28     2  temperature (0.01 °C)
+     30     1  charge (%)
+     31     1  flags: bit0 AC, bit1 charging, bit2 full, bit3 measured
+     32     8  cell voltages (4 × mV, zero-padded)
+     40     1  gauge blob length N
+     41     N  raw BatteryState bytes from the gauge chip
+   41+N     4  CRC-32 of everything before it
+    """
+    clamp = lambda v, lo, hi: max(lo, min(hi, int(round(v))))  # noqa: E731
+    flags = (s.on_ac << 0) | (s.charging << 1) | (s.full << 2) | (s.telemetry << 3)
+    cells = (list(s.cells_mv) + [0, 0, 0, 0])[:4]
+    blob = s.gauge_blob[:255]
+    body = struct.pack(
+        ">4sIIHhIIiHBB4HB",
+        FRAME_MAGIC, seq & 0xFFFFFFFF, int(s.t) & 0xFFFFFFFF,
+        clamp(s.volts * 1000, 0, 0xFFFF), clamp(s.amps_ma, -0x8000, 0x7FFF),
+        clamp(s.intake_w * 1000, 0, 0xFFFFFFFF), clamp(s.load_w * 1000, 0, 0xFFFFFFFF),
+        clamp(s.batt_w * 1000, -0x80000000, 0x7FFFFFFF),
+        clamp((s.temp_c or 0) * 100, 0, 0xFFFF), clamp(s.pct, 0, 255), flags,
+        *(clamp(c, 0, 0xFFFF) for c in cells), len(blob),
+    ) + blob
+    return body + struct.pack(">I", zlib.crc32(body))
+
+
+# ─────────────────────────────────────────────────────────────────────────── #
+# Session state
+# ─────────────────────────────────────────────────────────────────────────── #
+
+class Session:
+    def __init__(self):
+        self.history: deque[float] = deque(maxlen=1000)
+        self.events: deque = deque(maxlen=200)
+        self.frames: deque = deque(maxlen=40)   # (seq, bytes, prev_bytes, tick)
+        self.last: Sample | None = None
+        self.seq = 0
+        self.threat_shown = 0
+        self.threat_streak = 0
+        self.reset(quiet=True)
+
+    def reset(self, quiet=False):
+        self.started = time.time()
+        self.peak, self.low, self.total, self.n, self.wh = 0.0, None, 0.0, 0, 0.0
+        self.history.clear()
+        self.gap = True
+        if not quiet:
+            self.log("COUNTERS ZEROED", "info")
+
+    def log(self, msg, level="info"):
+        self.events.append((time.time(), msg, level))
+
+    @property
+    def avg(self):
+        return self.total / self.n if self.n else 0.0
+
+    def add(self, s: Sample, tick: int = 0):
+        p = self.last
+        tl = threat_level(s)
+        if p is None:
+            self.log("TELEMETRY LINK ESTABLISHED", "ok")
+            if not s.telemetry:
+                self.log("NO SMC LOAD SENSOR // DRAW IS ESTIMATED", "warn")
+            self.threat_shown = tl
+        else:
+            if p.on_ac and not s.on_ac:
+                self.log("GRID POWER LOST // RUNNING ON RESERVE", "crit")
+            elif s.on_ac and not p.on_ac:
+                self.log(f"GRID POWER RESTORED // {s.adapter_w or '?'}W LINK", "ok")
+            if s.full and not p.full:
+                self.log("CELLS AT FULL CAPACITY", "ok")
+            if not s.on_ac:
+                for th in (20, 10, 5):
+                    if p.pct > th >= s.pct:
+                        self.log(f"RESERVE AT {s.pct}% // BELOW {th}%",
+                                 "crit" if th <= 10 else "warn")
+
+            def over(x):
+                return bool(x.on_ac and x.adapter_w and x.load_w > x.adapter_w)
+            if over(s) and not over(p):
+                self.log("DRAW EXCEEDS ADAPTER RATING // CELLS SUPPLEMENTING", "crit")
+
+            # Only report a threat change once it has held for 4 samples.
+            if tl == self.threat_shown:
+                self.threat_streak = 0
+            else:
+                self.threat_streak += 1
+                if self.threat_streak >= 4:
+                    arrow = "▲" if tl > self.threat_shown else "▼"
+                    lvl = ["ok", "ok", "warn", "warn", "crit"][tl]
+                    self.log(f"THREAT LEVEL {arrow} {THREAT_LABELS[tl]}", lvl)
+                    self.threat_shown, self.threat_streak = tl, 0
+
+            if self.n >= 5 and s.load_w > self.peak * 1.1 + 0.5 and s.load_w > 5:
+                self.log(f"NEW PEAK DRAW // {s.load_w:.1f} W", "warn")
+
+            if not self.gap:
+                dt = min(max(s.t - p.t, 0), 10)
+                self.wh += (p.load_w + s.load_w) / 2 * dt / 3600
+
+        self.gap = False
+        self.peak = max(self.peak, s.load_w)
+        self.low = s.load_w if self.low is None else min(self.low, s.load_w)
+        self.total += s.load_w
+        self.n += 1
+        self.history.append(s.load_w)
+
+        self.seq += 1
+        frame = pack_frame(s, self.seq)
+        prev = self.frames[-1][1] if self.frames else b""
+        self.frames.append((self.seq, frame, prev, tick))
+        self.last = s
+
+
+@dataclass
+class State:
+    interval: float
+    host: str
+    paused: bool = False
+    frame: int = 0
+    err: str | None = None
+
+
+# ─────────────────────────────────────────────────────────────────────────── #
+# Rendering
+# ─────────────────────────────────────────────────────────────────────────── #
+
+THEME_COLOR = {
+    "phosphor": curses.COLOR_GREEN,
+    "amber": curses.COLOR_YELLOW,
+    "ice": curses.COLOR_CYAN,
+    "blood": curses.COLOR_RED,
+}
+
+FONT = {
+    "0": ["███", "█ █", "█ █", "█ █", "███"],
+    "1": ["██ ", " █ ", " █ ", " █ ", "███"],
+    "2": ["███", "  █", "███", "█  ", "███"],
+    "3": ["███", "  █", "███", "  █", "███"],
+    "4": ["█ █", "█ █", "███", "  █", "  █"],
+    "5": ["███", "█  ", "███", "  █", "███"],
+    "6": ["███", "█  ", "███", "█ █", "███"],
+    "7": ["███", "  █", "  █", "  █", "  █"],
+    "8": ["███", "█ █", "███", "█ █", "███"],
+    "9": ["███", "█ █", "███", "  █", "███"],
+    ".": [" ", " ", " ", " ", "█"],
+    "-": ["   ", "   ", "███", "   ", "   "],
+}
+
+BANNER = [
+    "██╗      █████╗ ██████╗ ██████╗ ██╗    ██╗ █████╗ ████████╗████████╗",
+    "██║     ██╔══██╗██╔══██╗██╔══██╗██║    ██║██╔══██╗╚══██╔══╝╚══██╔══╝",
+    "██║     ███████║██████╔╝██████╔╝██║ █╗ ██║███████║   ██║      ██║   ",
+    "██║     ██╔══██║██╔══██╗██╔═══╝ ██║███╗██║██╔══██║   ██║      ██║   ",
+    "███████╗██║  ██║██║  ██║██║     ╚███╔███╔╝██║  ██║   ██║      ██║   ",
+    "╚══════╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝      ╚══╝╚══╝ ╚═╝  ╚═╝   ╚═╝      ╚═╝   ",
+]
+
+
+def big(text, scale):
+    rows = [""] * 5
+    for ch in text:
+        g = FONT.get(ch, FONT["-"])
+        for i in range(5):
+            rows[i] += "".join(c * scale for c in g[i]) + " " * scale
+    return rows
+
+
+class UI:
+    def __init__(self, scr, theme, color=True):
+        self.scr = scr
+        self.color = bool(color) and curses.has_colors()
+        self.bg = -1
+        if self.color:
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+            except curses.error:
+                self.bg = curses.COLOR_BLACK
+        self.set_theme(theme)
+
+    def set_theme(self, theme):
+        self.theme = theme
+        B, D, R = curses.A_BOLD, curses.A_DIM, curses.A_REVERSE
+        if self.color:
+            p, bg = THEME_COLOR[theme], self.bg
+            curses.init_pair(1, p, bg)
+            curses.init_pair(2, curses.COLOR_WHITE, bg)
+            curses.init_pair(3, curses.COLOR_GREEN, bg)
+            curses.init_pair(4, curses.COLOR_YELLOW, bg)
+            curses.init_pair(5, curses.COLOR_RED, bg)
+            curses.init_pair(6, curses.COLOR_BLACK, p)
+            curses.init_pair(7, curses.COLOR_WHITE, curses.COLOR_RED)
+            cp = curses.color_pair
+            self.prim, self.hi, self.dim = cp(1), cp(1) | B, cp(1) | D
+            self.white = cp(2) | B
+            self.ok, self.warn, self.crit = cp(3) | B, cp(4) | B, cp(5) | B
+            self.crit_dim = cp(5) | D
+            self.bar, self.alarm = cp(6) | B, cp(7) | B
+        else:
+            self.prim, self.hi, self.dim, self.white = 0, B, D, B
+            self.ok, self.warn, self.crit, self.crit_dim = 0, B, B | R, D
+            self.bar, self.alarm = R, R | B
+
+    def level(self, name):
+        return {"ok": self.ok, "warn": self.warn, "crit": self.crit}.get(name, self.prim)
+
+    def threat(self, tl):
+        return [self.ok, self.ok, self.warn, self.warn, self.crit][tl]
+
+    def frac(self, f):
+        return self.ok if f < .6 else self.warn if f < .85 else self.crit
+
+    def put(self, y, x, text, attr=0, maxx=None):
+        h, w = self.scr.getmaxyx()
+        if y < 0 or y >= h or x >= w or not text:
+            return
+        if x < 0:
+            text, x = text[-x:], 0
+        limit = min(w, maxx) if maxx is not None else w
+        text = text[: max(0, limit - x)]
+        if not text:
+            return
+        try:
+            self.scr.addstr(y, x, text, attr)
+        except curses.error:
+            pass  # writing the bottom-right cell raises after drawing; harmless
+
+    def puts(self, y, x, parts, maxx=None):
+        for text, attr in parts:
+            self.put(y, x, text, attr, maxx)
+            x += len(text)
+        return x
+
+    def box(self, y, x, h, w, title=None):
+        a = self.dim
+        self.put(y, x, "┏" + "━" * (w - 2) + "┓", a)
+        for i in range(1, h - 1):
+            self.put(y + i, x, "┃", a)
+            self.put(y + i, x + w - 1, "┃", a)
+        self.put(y + h - 1, x, "┗" + "━" * (w - 2) + "┛", a)
+        if title:
+            self.puts(y, x + 2, [("┫ ", a), (title, self.hi), (" ┣", a)], x + w - 1)
+
+
+def bar_parts(width, frac):
+    frac = max(0.0, min(1.0, frac))
+    total = frac * width
+    full = int(total)
+    s = "█" * full
+    rem = int((total - full) * 8)
+    if full < width and rem:
+        s += PARTIAL[rem]
+    return s, width - len(s)
+
+
+def flow(n, direction, tick):
+    """A pipe segment. direction: 1 forward, -1 reverse, 0 idle, None cut."""
+    if direction is None:
+        mid = n // 2
+        return "·" * mid + "╳" + "·" * (n - mid - 1)
+    if direction == 0:
+        return "─" * n
+    head = "»" if direction > 0 else "«"
+    return "".join(
+        head if ((i - tick) if direction > 0 else (i + tick)) % 4 == 0 else "─"
+        for i in range(n)
+    )
+
+
+def draw_header(ui, s, st, W, tl, blink):
+    attr = ui.alarm if (tl == 4 and blink) else ui.bar
+    ui.put(0, 0, " " * W, attr)
+    ui.put(0, 0, f" ▓▒░ LARPWATT v{VERSION} // TACTICAL POWER TERMINAL ░▒▓", attr)
+    right = f"NODE {st.host}  {time.strftime('%H:%M:%S')} "
+    ui.put(0, W - len(right), right, attr)
+
+
+def draw_status(ui, s, st, tl, blink):
+    sep = ("  │  ", ui.dim)
+    if s.on_ac:
+        name = s.adapter_name or (f"{s.adapter_w}W ADAPTER" if s.adapter_w else "ADAPTER")
+        x = ui.puts(1, 1, [("SRC ", ui.dim), ("● GRID ", ui.ok), (name, ui.prim)])
+    else:
+        a = ui.warn if s.pct > 20 else ui.crit
+        dot = "●" if blink or s.pct > 20 else " "
+        x = ui.puts(1, 1, [("SRC ", ui.dim), (f"{dot} RESERVE", a), (f" {s.pct}%", ui.prim)])
+    ta = ui.threat(tl)
+    x = ui.puts(1, x, [sep, ("THREAT ", ui.dim), ("▰" * (tl + 1), ta),
+                       ("▱" * (4 - tl), ui.dim), (f" {THREAT_LABELS[tl]}", ta)])
+    if st.paused:
+        link = ("■ FROZEN", ui.warn)
+    else:
+        link = (("●" if blink else "○") + " LIVE", ui.ok)
+    x = ui.puts(1, x, [sep, ("LINK ", ui.dim), link])
+    if st.err:
+        ui.puts(1, x, [sep, ("FAULT", ui.crit)])
+
+
+def draw_core(ui, s, y, x, h, w, tl):
+    ui.box(y, x, h, w, "CORE DRAW")
+    iw = w - 4
+    txt = f"{s.load_w:.1f}"
+    rows = big(txt, 2)
+    if len(rows[0]) + 7 > iw:
+        rows = big(txt, 1)
+    attr = ui.threat(tl)
+    for i, r in enumerate(rows):
+        ui.put(y + 1 + i, x + 2, r, attr, x + w - 1)
+    ui.put(y + 5, x + 2 + len(rows[0]), "WATTS", ui.hi, x + w - 1)
+    src = "SMC SENSOR // MEASURED" if s.telemetry else "NO SENSOR // ESTIMATED"
+    ui.put(y + 6, x + 2, src, ui.dim, x + w - 1)
+
+
+def draw_flow(ui, sess, st, y, x, h, w):
+    s = sess.last
+    ui.box(y, x, h, w, "POWER FLOW")
+    x0, iw, mx = x + 2, w - 4, x + w - 1
+    tick = st.frame // 2
+    nodes = ["[GRID]", "[CORE]", "[CELLS]"]
+    seg = max(3, (iw - sum(map(len, nodes))) // 2)
+
+    if not s.on_ac:
+        d1, a1 = None, ui.crit
+    elif s.intake_w > 0.1:
+        d1, a1 = 1, ui.ok
+    else:
+        d1, a1 = 0, ui.dim
+    if s.batt_w > 0.05:
+        d2, a2 = 1, ui.ok
+    elif s.batt_w < -0.05:
+        d2, a2 = -1, ui.warn
+    else:
+        d2, a2 = 0, ui.dim
+
+    gx = x0
+    cx = gx + len(nodes[0]) + seg
+    bx = cx + len(nodes[1]) + seg
+    ui.puts(y + 1, gx, [
+        (nodes[0], ui.hi if s.on_ac else ui.crit), (flow(seg, d1, tick), a1),
+        (nodes[1], ui.white), (flow(seg, d2, tick), a2),
+        (nodes[2], ui.hi),
+    ], mx)
+
+    def under(nx, label, val, attr):
+        cxx = nx + len(label) // 2 - len(val) // 2
+        ui.put(y + 2, max(x0, cxx), val, attr, mx)
+
+    under(gx, nodes[0], f"{s.intake_w:.1f}W" if s.on_ac else "OFFLINE", ui.prim if s.on_ac else ui.crit)
+    under(cx, nodes[1], f"{s.load_w:.1f}W", ui.white)
+    under(bx, nodes[2], f"{s.batt_w:+.1f}W", a2 if d2 else ui.prim)
+
+    low = sess.low if sess.low is not None else 0.0
+    ui.puts(y + 4, x0, [("PEAK ", ui.dim), (f"{sess.peak:.1f}W", ui.white),
+                        ("  AVG ", ui.dim), (f"{sess.avg:.1f}W", ui.white),
+                        ("  MIN ", ui.dim), (f"{low:.1f}W", ui.white)], mx)
+    el = int(time.time() - sess.started)
+    ui.puts(y + 5, x0, [("BURNED ", ui.dim), (f"{sess.wh:.3f} Wh", ui.white),
+                        ("  SESSION ", ui.dim),
+                        (f"{el // 3600:02d}:{el % 3600 // 60:02d}:{el % 60:02d}", ui.white)], mx)
+    ui.puts(y + 6, x0, [("SAMPLES ", ui.dim), (str(sess.n), ui.white),
+                        ("  RATE ", ui.dim), (f"{st.interval:g}s", ui.white),
+                        ("  FRAME ", ui.dim), (f"#{sess.seq:06d}", ui.white)], mx)
+
+
+def draw_gauges(ui, sess, y, x, h, w):
+    s = sess.last
+    ui.box(y, x, h, w, "SYSTEMS")
+    vw = 30
+    bw = max(10, w - 4 - 9 - 2 - vw - 1)
+    x0 = x + 2
+
+    def gauge(row, label, frac, attr, value, vattr=None):
+        yy = y + 1 + row
+        ui.put(yy, x0, f"{label:<8}", ui.prim)
+        filled, empty = bar_parts(bw, frac)
+        ui.puts(yy, x0 + 9, [("[", ui.dim), (filled, attr), ("░" * empty, ui.dim), ("]", ui.dim)])
+        ui.put(yy, x0 + 9 + bw + 3, value, vattr or ui.white, x + w - 1)
+
+    if s.on_ac and s.adapter_w:
+        f = s.intake_w / s.adapter_w
+        gauge(0, "INTAKE", f, ui.frac(f), f"{s.intake_w:5.1f} / {s.adapter_w} W  {round(f * 100):3d}%")
+    elif s.on_ac:
+        gauge(0, "INTAKE", 0, ui.ok, f"{s.intake_w:5.1f} W")
+    else:
+        gauge(0, "INTAKE", 0, ui.crit, "OFFLINE // NO GRID", ui.crit)
+
+    scale = max(s.adapter_w if (s.on_ac and s.adapter_w) else 0, sess.peak, 1)
+    gauge(1, "CORE", s.load_w / scale, ui.threat(threat_level(s)),
+          f"{s.load_w:5.1f} W  PEAK {sess.peak:5.1f} W")
+
+    ra = ui.ok if s.pct > 50 else ui.warn if s.pct > 20 else ui.crit
+    arrow = "▲" if s.batt_w > 0.05 else "▼" if s.batt_w < -0.05 else "■"
+    gauge(2, "RESERVE", s.pct / 100, ra, f"{s.pct:3d}%  {arrow} {s.batt_w:+5.1f} W  {eta_str(s)}")
+
+
+def draw_scope(ui, sess, y, x, h, w):
+    s = sess.last
+    ch, cw = h - 2, w - 2
+    axis = 7
+    pw = cw - axis
+    vals = list(sess.history)[-pw:] if pw > 0 else []
+    ui.box(y, x, h, w, f"SCOPE // CORE DRAW W // {len(vals)} SAMPLES")
+    if pw <= 0 or ch <= 0:
+        return
+    limit = s.adapter_w if (s.on_ac and s.adapter_w) else None
+    ymax = max(max(vals, default=0), limit or 0, 5) * 1.15
+    bottom = y + ch
+
+    for r in range(ch):
+        if r == ch - 1:
+            lab = f"{ymax:5.1f}┤"
+        elif r == 0:
+            lab = f"{0:5.1f}┤"
+        elif r == ch // 2 and ch >= 5:
+            lab = f"{ymax * (r + 1) / ch:5.1f}┤"
+        else:
+            lab = "     │"
+        ui.put(bottom - r, x + 1, lab, ui.dim)
+
+    px = x + 1 + axis
+    if limit:
+        lr = min(int(limit / ymax * ch), ch - 1)
+        ui.put(bottom - lr, px, "┄" * pw, ui.crit_dim)
+        tag = f" LIMIT {limit}W "
+        ui.put(bottom - lr, px, tag, ui.crit_dim)
+
+    off = pw - len(vals)
+    for i, v in enumerate(vals):
+        e = int(round(v / ymax * ch * 8))
+        if v > 0:
+            e = max(e, 1)
+        attr = ui.white if i == len(vals) - 1 else ui.frac(v / limit if limit else v / ymax)
+        cx = px + off + i
+        for r in range(ch):
+            cell = max(0, min(8, e - r * 8))
+            if not cell:
+                break
+            ui.put(bottom - r, cx, BLOCKS[cell], attr)
+
+
+def hex_bpr(w):
+    """Bytes per row that fit a hex panel of outer width w."""
+    return 8 if w >= 43 else 4
+
+
+def hex_width(W):
+    return 43 if W >= 100 else 27
+
+
+def draw_hex(ui, sess, st, y, x, h, w):
+    ui.box(y, x, h, w, "RAW FRAME // HEX")
+    ih = h - 2
+    if ih <= 0:
+        return
+    bpr = hex_bpr(w)
+    x0, mx = x + 2, x + w - 1
+
+    # Build the stream of lines, newest last. The newest frame "prints out"
+    # one row at a time instead of appearing all at once.
+    lines = []
+    frames = list(sess.frames)
+    for idx, (seq, data, prev, tick) in enumerate(frames):
+        lines.append(("sep", seq, len(data)))
+        rows = [("row", o, data[o:o + bpr], prev[o:o + bpr]) for o in range(0, len(data), bpr)]
+        if idx == len(frames) - 1 and not st.paused:
+            shown = max(1, (st.frame - tick + 1) * 2)   # 2 rows per tick
+            if shown < len(rows):
+                rows = rows[:shown] + [("cursor",)]
+        lines.extend(rows)
+    lines = lines[-ih:]
+
+    for i, ln in enumerate(lines):
+        yy = y + 1 + i
+        if ln[0] == "sep":
+            _, seq, n = ln
+            label = f"── FRAME #{seq:06d} · {n}B "
+            ui.put(yy, x0, label + "─" * max(0, w - 4 - len(label)), ui.dim, mx)
+        elif ln[0] == "cursor":
+            ui.put(yy, x0, "▌" if st.frame % 2 else "█", ui.hi, mx)
+        else:
+            _, off, chunk, prev = ln
+            cx = ui.puts(yy, x0, [(f"{off:04x} ", ui.dim)], mx)
+            for j, b in enumerate(chunk):
+                changed = j >= len(prev) or prev[j] != b
+                ui.put(yy, cx, f"{b:02x}", ui.white if changed else ui.prim, mx)
+                cx += 3
+            cx += 3 * (bpr - len(chunk))
+            asc = "".join(chr(b) if 32 <= b < 127 else "·" for b in chunk)
+            ui.puts(yy, cx, [("│", ui.dim), (asc.ljust(bpr), ui.prim), ("│", ui.dim)], mx)
+
+
+def draw_telemetry(ui, s, y, x, h, w):
+    ui.box(y, x, h, w, "CELL TELEMETRY")
+    x0, mx = x + 2, x + w - 1
+    colw = (w - 4) // 2
+
+    def opt(v, fmt):
+        return fmt.format(v) if v is not None else "--"
+
+    spread = (max(s.cells_mv) - min(s.cells_mv)) if s.cells_mv else 0
+    cells = " ".join(f"{c / 1000:.3f}" for c in s.cells_mv) + f" V  Δ{spread}mV" if s.cells_mv else "--"
+    if s.on_ac and s.adapter_name:
+        adapter = f"{s.adapter_name}" + (f" @ {s.adapter_v:.1f}V" if s.adapter_v else "")
+    else:
+        adapter = "DISCONNECTED"
+    charge = f"{s.cap_mah}/{s.max_mah} mAh" if s.cap_mah and s.max_mah else "--"
+    rows = [
+        [("VOLTAGE", f"{s.volts:.2f} V"), ("CURRENT", f"{s.amps_ma:+d} mA")],
+        [("THERMAL", opt(s.temp_c, "{:.1f}°C")), ("CYCLES", opt(s.cycles, "{}"))],
+        [("HEALTH", opt(s.health_pct, "{:.1f}%")), ("CHARGE", charge)],
+        [("CELLS", cells)],
+        [("ADAPTER", adapter)],
+        [("ETA", eta_str(s)), ("BATTERY", f"{s.batt_w:+.1f} W")],
+    ]
+    for i, row in enumerate(rows[: h - 2]):
+        for j, (k, v) in enumerate(row):
+            ui.puts(y + 1 + i, x0 + j * colw, [(f"{k:<9}", ui.dim), (v, ui.white)], mx)
+
+
+def draw_log(ui, sess, y, x, h, w):
+    ui.box(y, x, h, w, "EVENT LOG")
+    x0, mx = x + 2, x + w - 1
+    marks = {"crit": "!!", "warn": "!>", "ok": ">>", "info": "··"}
+    evs = list(sess.events)[-(h - 2):]
+    for i, (ts, msg, lvl) in enumerate(evs):
+        ui.puts(y + 1 + i, x0, [(time.strftime("%H:%M:%S", time.localtime(ts)) + " ", ui.dim),
+                                (f"{marks.get(lvl, '··')} {msg}", ui.level(lvl))], mx)
+
+
+def draw_footer(ui, st, y, W):
+    keys = [("Q", "ABORT"), ("P", "RESUME" if st.paused else "FREEZE"),
+            ("+/-", "RATE"), ("T", "THEME"), ("R", "RESET")]
+    x = 1
+    for k, label in keys:
+        x = ui.puts(y, x, [(f" {k} ", ui.bar), (f" {label}  ", ui.prim)])
+    right = f"THEME:{ui.theme.upper()} "
+    ui.put(y, W - len(right), right, ui.dim)
+
+
+def draw(ui, sess, st):
+    scr = ui.scr
+    scr.erase()
+    H, W = scr.getmaxyx()
+    s = sess.last
+    if W < MIN_W or H < MIN_H:
+        msg = f"VIEWPORT TOO SMALL // NEED {MIN_W}x{MIN_H}, HAVE {W}x{H}"
+        ui.put(H // 2, max(0, (W - len(msg)) // 2), msg, ui.crit)
+        sub = f"CORE DRAW {s.load_w:.1f} W"
+        ui.put(H // 2 + 1, max(0, (W - len(sub)) // 2), sub, ui.hi)
+        return
+
+    tl = threat_level(s)
+    blink = (st.frame // 5) % 2 == 0
+    draw_header(ui, s, st, W, tl, blink)
+    draw_status(ui, s, st, tl, blink)
+
+    lw = W // 2
+    draw_core(ui, s, 2, 0, 8, lw, tl)
+    draw_flow(ui, sess, st, 2, lw, 8, W - lw)
+    draw_gauges(ui, sess, 10, 0, 5, W)
+
+    avail = H - 16
+    bh = 8 if avail >= 14 else 6 if avail >= 10 else 4 if avail >= 8 else 0
+    sh = avail - bh
+    if sh >= 3:
+        hw = hex_width(W)
+        draw_scope(ui, sess, 15, 0, sh, W - hw)
+        draw_hex(ui, sess, st, 15, W - hw, sh, hw)
+    if bh:
+        draw_telemetry(ui, s, H - 1 - bh, 0, bh, lw)
+        draw_log(ui, sess, H - 1 - bh, lw, bh, W - lw)
+    draw_footer(ui, st, H - 1, W)
+
+
+# ─────────────────────────────────────────────────────────────────────────── #
+# Boot sequence
+# ─────────────────────────────────────────────────────────────────────────── #
+
+def boot_checks(s: Sample):
+    checks = [("SMC TELEMETRY BUS", "ONLINE" if s.telemetry else "DEGRADED // ESTIMATING",
+               "ok" if s.telemetry else "warn")]
+    if s.on_ac:
+        v = f" @ {s.adapter_v:.1f}V" if s.adapter_v else ""
+        checks.append(("POWER SOURCE", f"GRID // {s.adapter_name or 'ADAPTER'}{v}", "ok"))
+    else:
+        checks.append(("POWER SOURCE", f"RESERVE CELLS // {s.pct}%", "warn"))
+    if s.cells_mv:
+        spread = max(s.cells_mv) - min(s.cells_mv)
+        checks.append(("CELL ARRAY", f"{len(s.cells_mv)} CELLS // " +
+                       " ".join(f"{c / 1000:.3f}" for c in s.cells_mv) + " V",
+                       "ok" if spread < 50 else "warn"))
+    if s.health_pct:
+        checks.append(("RESERVE INTEGRITY",
+                       f"{s.health_pct:.1f}% OF DESIGN // {s.cycles or '?'} CYCLES",
+                       "ok" if s.health_pct >= 80 else "warn"))
+    if s.temp_c is not None:
+        checks.append(("THERMAL SENSORS", f"{s.temp_c:.1f}°C", "ok" if s.temp_c < 45 else "warn"))
+    tl = threat_level(s)
+    checks.append(("CORE DRAW", f"{s.load_w:.1f} W // {THREAT_LABELS[tl]}",
+                   ["ok", "ok", "warn", "warn", "crit"][tl]))
+    if s.gauge_blob:
+        checks.append(("GAUGE CHIP DUMP", f"{len(s.gauge_blob)} BYTES // " +
+                       s.gauge_blob[:6].hex(" ") + " …", "ok"))
+    checks.append(("HUD", "ARMED", "ok"))
+    return checks
+
+
+def boot(ui, s, host):
+    scr = ui.scr
+    H, W = scr.getmaxyx()
+    scr.erase()
+
+    def pause(ms):
+        scr.timeout(ms)
+        return scr.getch() != -1   # any key skips the boot
+
+    y = 1
+    if W >= 74 and H >= 24:
+        for line in BANNER:
+            ui.put(y, 2, line, ui.hi)
+            y += 1
+            scr.refresh()
+            if pause(55):
+                return
+        y += 1
+    ui.put(y, 2, f"TACTICAL POWER TERMINAL v{VERSION} // NODE {host} // {time.strftime('%Y-%m-%d %H:%M:%S')}", ui.dim)
+    y += 2
+    scr.refresh()
+
+    checks = boot_checks(s)
+    worst = "ok"
+    for label, value, level in checks:
+        dots = "." * max(2, 24 - len(label))
+        ui.put(y, 2, "[ .. ]", ui.dim)
+        ui.put(y, 9, f"{label} {dots}", ui.prim)
+        scr.refresh()
+        if pause(random.randint(90, 260)):
+            return
+        tag = {"ok": "[ OK ]", "warn": "[WARN]", "crit": "[FAIL]"}[level]
+        ui.put(y, 2, tag, ui.level(level))
+        ui.put(y, 9 + len(label) + len(dots) + 2, value, ui.white)
+        if level != "ok" and worst != "crit":
+            worst = level
+        y += 1
+        scr.refresh()
+
+    y += 1
+    msg = (">>> ALL SYSTEMS NOMINAL. ENGAGING HUD" if worst == "ok"
+           else ">>> WARNINGS PRESENT. ENGAGING HUD ANYWAY")
+    for i in range(len(msg)):
+        ui.put(y, 2, msg[: i + 1] + "█", ui.hi)
+        scr.refresh()
+        if pause(16):
+            return
+    pause(650)
+
+
+# ─────────────────────────────────────────────────────────────────────────── #
+# Main loop
+# ─────────────────────────────────────────────────────────────────────────── #
+
+def run(scr, args):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    scr.keypad(True)
+    host = socket.gethostname().split(".")[0].upper()
+    ui = UI(scr, args.theme)
+    first = sample()
+    if not args.no_boot:
+        boot(ui, first, host)
+    scr.timeout(100)
+
+    st = State(interval=args.interval, host=host)
+    sess = Session()
+    sess.add(first, st.frame)
+    next_t = time.monotonic() + st.interval
+
+    while True:
+        k = scr.getch()
+        if k in (ord("q"), ord("Q"), 27):
+            break
+        if k in (ord("p"), ord("P"), ord(" ")):
+            st.paused = not st.paused
+            sess.gap = True
+            sess.log("FEED FROZEN" if st.paused else "FEED RESUMED", "info")
+        elif k in (ord("+"), ord("="), ord("-"), ord("_")):
+            i = min(range(len(RATES)), key=lambda j: abs(RATES[j] - st.interval))
+            i = max(0, i - 1) if k in (ord("+"), ord("=")) else min(len(RATES) - 1, i + 1)
+            st.interval = RATES[i]
+            sess.log(f"SAMPLE RATE → {st.interval:g}s", "info")
+            next_t = min(next_t, time.monotonic() + st.interval)
+        elif k in (ord("t"), ord("T")):
+            ui.set_theme(THEMES[(THEMES.index(ui.theme) + 1) % len(THEMES)])
+        elif k in (ord("r"), ord("R")):
+            sess.reset()
+
+        now = time.monotonic()
+        if not st.paused and now >= next_t:
+            try:
+                sess.add(sample(), st.frame)
+                st.err = None
+            except TelemetryError as e:
+                if st.err is None:
+                    sess.log(f"TELEMETRY FAULT // {e}", "crit")
+                st.err = str(e)
+            next_t = now + st.interval
+
+        draw(ui, sess, st)
+        scr.refresh()
+        if not st.paused:
+            st.frame += 1
+
+
+def print_summary(s: Sample):
+    tl = threat_level(s)
+    print(f"CORE DRAW  {s.load_w:6.1f} W   [{THREAT_LABELS[tl]}]")
+    if s.on_ac:
+        print(f"GRID IN    {s.intake_w:6.1f} W   ({s.adapter_name or 'adapter'})")
+    else:
+        print("GRID IN     OFFLINE   (on battery)")
+    print(f"CELLS      {s.batt_w:+6.1f} W   {s.pct}%  {eta_str(s)}")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="larpwatt",
+        description="Tactical power telemetry terminal for macOS.",
+    )
+    ap.add_argument("-i", "--interval", type=float, default=1.0,
+                    help="seconds between samples (default 1.0)")
+    ap.add_argument("-t", "--theme", choices=THEMES, default="phosphor")
+    ap.add_argument("--no-boot", action="store_true", help="skip the boot sequence")
+    ap.add_argument("--once", action="store_true", help="print one reading and exit")
+    ap.add_argument("--json", action="store_true", help="print one reading as JSON and exit")
+    ap.add_argument("--version", action="version", version=f"larpwatt {VERSION}")
+    args = ap.parse_args()
+
+    if sys.platform != "darwin":
+        print("larpwatt: macOS only", file=sys.stderr)
+        return 1
+    if args.interval < 0.1:
+        ap.error("--interval must be at least 0.1")
+
+    try:
+        s = sample()
+    except TelemetryError as e:
+        print(f"larpwatt: {e}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        d = asdict(s)
+        d["gauge_blob"] = s.gauge_blob.hex()
+        d["frame_hex"] = pack_frame(s, 1).hex()
+        print(json.dumps(d, indent=2))
+        return 0
+    if args.once:
+        print_summary(s)
+        return 0
+
+    locale.setlocale(locale.LC_ALL, "")
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.wrapper(run, args)
+    except KeyboardInterrupt:
+        pass
+    except TelemetryError as e:
+        print(f"larpwatt: {e}", file=sys.stderr)
+        return 1
+    print("LARPWATT // LINK TERMINATED")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
