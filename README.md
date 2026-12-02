@@ -59,7 +59,7 @@ On AC: core draw as a fraction of the adapter's rating:
 | 24 | 4 | battery power (mW, signed) |
 | 28 | 2 | temperature (0.01 °C) |
 | 30 | 1 | charge (%) |
-| 31 | 1 | flags: bit0 AC, bit1 charging, bit2 full, bit3 measured |
+| 31 | 1 | flags: bit0 AC, bit1 charging, bit2 full, bit3 measured, bit4 stale |
 | 32 | 8 | cell voltages (4 × mV, zero-padded) |
 | 40 | 1 | gauge blob length N |
 | 41 | N | raw `BatteryState` bytes straight from the gauge chip |
@@ -70,3 +70,12 @@ On AC: core draw as a fraction of the adapter's rating:
 ```
 ln -s ~/projects/larpwatt/larpwatt /opt/homebrew/bin/larpwatt
 ```
+
+## Why it says SYNCING after you plug/unplug
+
+macOS updates "charger connected" and "power in" instantly, but the battery's
+gauge chip only refreshes its current/voltage every 1–60 s. For that window the
+raw data contradicts itself (e.g. a **negative** system load, or cells "charging"
+with no charger). larpwatt flags those readings as stale, holds the last good
+load as an estimate (`~10.0W`), shows the cells as `SYNC…`, and logs
+`GAUGE SYNCING` / `GAUGE SYNCED` in the event log.

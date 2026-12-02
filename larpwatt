@@ -70,6 +70,8 @@ class Sample:
     adapter_v: float | None = None
     telemetry: bool = True       # False = load is estimated, not measured
     gauge_blob: bytes = b""      # raw BatteryState bytes from the gauge chip
+    gauge_age: int | None = None # seconds since the gauge chip last refreshed
+    stale: bool = False          # gauge hasn't caught up with a plug/unplug yet
 
 
 def _signed(v):
@@ -107,7 +109,7 @@ def parse(d: dict, t: float) -> Sample:
     intake_w = (tel.get("SystemPowerIn") or 0) / 1000 if on_ac else 0.0
     measured = tel.get("SystemLoad")
     if measured:
-        load_w, telemetry = measured / 1000, True
+        load_w, telemetry = _signed(measured) / 1000, True
     else:
         load_w = max(intake_w - batt_w if on_ac else -batt_w, 0.0)
         telemetry = False
@@ -135,6 +137,14 @@ def parse(d: dict, t: float) -> Sample:
     cells = [c for c in (bdata.get("CellVoltage") or []) if isinstance(c, int) and c > 0]
     blob = bdata.get("BatteryState")
 
+    upd = d.get("UpdateTime")
+    gauge_age = max(0, int(t - upd)) if isinstance(upd, int) and upd > 0 else None
+    # Plug state and SystemPowerIn update the instant you (un)plug, but the gauge
+    # chip's current/voltage refresh lazily (measured 1–60 s apart). In between,
+    # the mix contradicts itself: a negative load, or cells "charging" with no
+    # charger attached. Flag it so the HUD doesn't draw impossible power flow.
+    stale = load_w < 0 or (not on_ac and batt_w > 0.05)
+
     return Sample(
         t=t, on_ac=on_ac, charging=charging, full=bool(d.get("FullyCharged")),
         pct=pct, intake_w=intake_w, load_w=load_w, batt_w=batt_w,
@@ -143,15 +153,27 @@ def parse(d: dict, t: float) -> Sample:
         cycles=d.get("CycleCount"), health_pct=health,
         cap_mah=d.get("AppleRawCurrentCapacity"), max_mah=raw_max,
         design_mah=design, cells_mv=cells, eta_min=eta,
-        adapter_name=adapter.get("Name") or adapter.get("Description"),
+        adapter_name=(adapter.get("Name") or adapter.get("Description") or "").strip() or None,
         adapter_w=adapter.get("Watts"), adapter_v=av / 1000 if av else None,
         telemetry=telemetry,
         gauge_blob=blob if isinstance(blob, bytes) else b"",
+        gauge_age=gauge_age, stale=stale,
     )
 
 
 def sample() -> Sample:
     return parse(read_raw(), time.time())
+
+
+def settle(s: Sample, prev: Sample | None):
+    """Swap self-contradictory (stale) readings for an estimate: hold the last
+    known load, and infer the battery flow from it."""
+    if not s.stale:
+        return
+    est = prev.load_w if prev is not None else 0.0
+    s.load_w = est
+    s.batt_w = s.intake_w - est if s.on_ac else -est
+    s.telemetry = False
 
 
 def threat_level(s: Sample) -> int:
@@ -195,14 +217,15 @@ def pack_frame(s: Sample, seq: int) -> bytes:
      24     4  battery power (mW, signed)
      28     2  temperature (0.01 °C)
      30     1  charge (%)
-     31     1  flags: bit0 AC, bit1 charging, bit2 full, bit3 measured
+     31     1  flags: bit0 AC, bit1 charging, bit2 full, bit3 measured, bit4 stale
      32     8  cell voltages (4 × mV, zero-padded)
      40     1  gauge blob length N
      41     N  raw BatteryState bytes from the gauge chip
    41+N     4  CRC-32 of everything before it
     """
     clamp = lambda v, lo, hi: max(lo, min(hi, int(round(v))))  # noqa: E731
-    flags = (s.on_ac << 0) | (s.charging << 1) | (s.full << 2) | (s.telemetry << 3)
+    flags = ((s.on_ac << 0) | (s.charging << 1) | (s.full << 2)
+             | (s.telemetry << 3) | (s.stale << 4))
     cells = (list(s.cells_mv) + [0, 0, 0, 0])[:4]
     blob = s.gauge_blob[:255]
     body = struct.pack(
@@ -249,10 +272,13 @@ class Session:
 
     def add(self, s: Sample, tick: int = 0):
         p = self.last
+        settle(s, p)
         tl = threat_level(s)
         if p is None:
             self.log("TELEMETRY LINK ESTABLISHED", "ok")
-            if not s.telemetry:
+            if s.stale:
+                self.log("GAUGE SYNCING // CELL DATA STALE, HOLDING ESTIMATE", "warn")
+            elif not s.telemetry:
                 self.log("NO SMC LOAD SENSOR // DRAW IS ESTIMATED", "warn")
             self.threat_shown = tl
         else:
@@ -260,6 +286,10 @@ class Session:
                 self.log("GRID POWER LOST // RUNNING ON RESERVE", "crit")
             elif s.on_ac and not p.on_ac:
                 self.log(f"GRID POWER RESTORED // {s.adapter_w or '?'}W LINK", "ok")
+            if s.stale and not p.stale:
+                self.log("GAUGE SYNCING // CELL DATA STALE, HOLDING ESTIMATE", "warn")
+            elif p.stale and not s.stale:
+                self.log("GAUGE SYNCED // LIVE CELL DATA", "ok")
             if s.full and not p.full:
                 self.log("CELLS AT FULL CAPACITY", "ok")
             if not s.on_ac:
@@ -501,8 +531,13 @@ def draw_core(ui, s, y, x, h, w, tl):
     for i, r in enumerate(rows):
         ui.put(y + 1 + i, x + 2, r, attr, x + w - 1)
     ui.put(y + 5, x + 2 + len(rows[0]), "WATTS", ui.hi, x + w - 1)
-    src = "SMC SENSOR // MEASURED" if s.telemetry else "NO SENSOR // ESTIMATED"
-    ui.put(y + 6, x + 2, src, ui.dim, x + w - 1)
+    if s.stale:
+        src, a = "GAUGE SYNCING // HOLDING ESTIMATE", ui.warn
+    elif s.telemetry:
+        src, a = "SMC SENSOR // MEASURED", ui.dim
+    else:
+        src, a = "NO SENSOR // ESTIMATED", ui.dim
+    ui.put(y + 6, x + 2, src, a, x + w - 1)
 
 
 def draw_flow(ui, sess, st, y, x, h, w):
@@ -540,8 +575,11 @@ def draw_flow(ui, sess, st, y, x, h, w):
         ui.put(y + 2, max(x0, cxx), val, attr, mx)
 
     under(gx, nodes[0], f"{s.intake_w:.1f}W" if s.on_ac else "OFFLINE", ui.prim if s.on_ac else ui.crit)
-    under(cx, nodes[1], f"{s.load_w:.1f}W", ui.white)
-    under(bx, nodes[2], f"{s.batt_w:+.1f}W", a2 if d2 else ui.prim)
+    under(cx, nodes[1], f"{'~' if s.stale else ''}{s.load_w:.1f}W", ui.white)
+    if s.stale:
+        under(bx, nodes[2], "SYNC…", ui.warn)
+    else:
+        under(bx, nodes[2], f"{s.batt_w:+.1f}W", a2 if d2 else ui.prim)
 
     low = sess.low if sess.low is not None else 0.0
     ui.puts(y + 4, x0, [("PEAK ", ui.dim), (f"{sess.peak:.1f}W", ui.white),
@@ -699,12 +737,13 @@ def draw_telemetry(ui, s, y, x, h, w):
         adapter = "DISCONNECTED"
     charge = f"{s.cap_mah}/{s.max_mah} mAh" if s.cap_mah and s.max_mah else "--"
     rows = [
-        [("VOLTAGE", f"{s.volts:.2f} V"), ("CURRENT", f"{s.amps_ma:+d} mA")],
+        [("VOLTAGE", f"{s.volts:.2f} V"),
+         ("CURRENT", "SYNC…" if s.stale else f"{s.amps_ma:+d} mA")],
         [("THERMAL", opt(s.temp_c, "{:.1f}°C")), ("CYCLES", opt(s.cycles, "{}"))],
         [("HEALTH", opt(s.health_pct, "{:.1f}%")), ("CHARGE", charge)],
         [("CELLS", cells)],
         [("ADAPTER", adapter)],
-        [("ETA", eta_str(s)), ("BATTERY", f"{s.batt_w:+.1f} W")],
+        [("ETA", eta_str(s)), ("GAUGE", opt(s.gauge_age, "{}s AGO") + (" SYNC" if s.stale else ""))],
     ]
     for i, row in enumerate(rows[: h - 2]):
         for j, (k, v) in enumerate(row):
@@ -908,6 +947,11 @@ def run(scr, args):
 
 
 def print_summary(s: Sample):
+    if s.stale:
+        age = f" (last refresh {s.gauge_age}s ago)" if s.gauge_age is not None else ""
+        print(f"SYNCING    battery gauge hasn't caught up with a plug change{age}.")
+        print("           Readings contradict each other; try again in under a minute.")
+        return
     tl = threat_level(s)
     print(f"CORE DRAW  {s.load_w:6.1f} W   [{THREAT_LABELS[tl]}]")
     if s.on_ac:
